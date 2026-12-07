@@ -24,6 +24,7 @@ let productTitle = 'Test item';
 let orders: any[] = [];
 let bulkRejects = false;
 let zeroRefused = false;
+let endedOnEbay = false;
 let offerStatus = 'PUBLISHED';
 
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
@@ -60,6 +61,10 @@ globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
     );
   if (url.includes('/bulk_update_price_quantity') && zeroRefused && body.requests[0].shipToLocationAvailability?.quantity === 0)
     return json({ responses: [{ sku: body.requests[0].sku, offerId: 'O1', statusCode: 400, errors: [{ errorId: 25004, message: 'The eBay listing associated with the inventory item, or the unpublished offer has an invalid quantity. The quantity must be a valid number greater than 0.' }] }] }, 400);
+  if (url.includes('/bulk_update_price_quantity') && endedOnEbay)
+    return json({ responses: [{ sku: body.requests[0].sku, statusCode: 400, errors: [{ errorId: 25002, message: 'A user error has occurred. You are not allowed to revise an ended item "L1".' }] }] }, 400);
+  if (url.includes('/sell/inventory/v1/inventory_item/')) return new Response(null, { status: 204 });
+  if (url.endsWith('/offer/O1/publish') && endedOnEbay) return (endedOnEbay = false), (offerStatus = 'PUBLISHED'), json({ listingId: 'L3' });
   if (url.endsWith('/offer/O1/withdraw')) return (offerStatus = 'UNPUBLISHED'), json({ listingId: 'L1' });
   if (url.endsWith('/offer/O1/publish')) return (offerStatus = 'PUBLISHED'), json({ listingId: 'L2' });
   if (url.includes('/bulk_update_price_quantity')) return json({ responses: body.requests.map((r: any) => ({ sku: r.sku, statusCode: 200 })) });
@@ -84,6 +89,7 @@ beforeEach(() => {
   calls = [];
   bulkRejects = false;
   zeroRefused = false;
+  endedOnEbay = false;
   offerStatus = 'PUBLISHED';
   run('DELETE FROM ebay_listings');
   run('DELETE FROM processed_orders');
@@ -214,4 +220,27 @@ test("when eBay refuses quantity 0 (out-of-stock option off), the sold-out listi
   assert.ok(calls.some((c) => c.url.endsWith('/offer/O1/publish')), 'relisted once Shopify has stock');
   const l = get<{ status: string; ebay_listing_id: string }>('SELECT status, ebay_listing_id FROM ebay_listings')!;
   assert.deepEqual([l.status, l.ebay_listing_id], ['published', 'L2']);
+});
+
+test('restocking a listing that eBay ended (sold out) relists it instead of failing every run', async () => {
+  endedOnEbay = true;
+  run(`UPDATE listing_items SET ebay_qty = 0, shopify_qty = 0`);
+  shopifyAvailable = 1;
+  const summary = await syncShopifyToEbay();
+  assert.match(summary, /1 updated, 0 failed/);
+  const publishedAt = calls.findIndex((c) => c.url.endsWith('/offer/O1/publish'));
+  assert.ok(publishedAt > 0, 'offer published again');
+  assert.ok(calls.findIndex((c) => c.url.includes('/inventory_item/')) < publishedAt, 'stock is set before publishing');
+  const l = get<{ status: string; ebay_listing_id: string }>('SELECT status, ebay_listing_id FROM ebay_listings')!;
+  assert.deepEqual([l.status, l.ebay_listing_id], ['published', 'L3']);
+  assert.equal(get<{ ebay_qty: number }>(`SELECT ebay_qty FROM listing_items WHERE sku = 'SKU1'`)!.ebay_qty, 1);
+});
+
+test('a sold-out listing that eBay already ended is recorded as out of stock, not an error', async () => {
+  endedOnEbay = true;
+  shopifyAvailable = 0;
+  const summary = await syncShopifyToEbay();
+  assert.match(summary, /1 updated, 0 failed/);
+  assert.equal(get<{ status: string }>('SELECT status FROM ebay_listings')!.status, 'out_of_stock');
+  assert.ok(!calls.some((c) => c.url.endsWith('/publish')), 'nothing to relist without stock');
 });

@@ -4,7 +4,7 @@ import { config } from './config.ts';
 import { ebayConf } from './credentials.ts';
 import { all, backupDatabase, get, getSettings, getState, nowIso, run, setState } from './db.ts';
 import * as ebay from './ebay.ts';
-import { getItems, getListing, offerPayload, rulesFor, targetPrice, targetQuantity, type Item, type Listing } from './listings.ts';
+import { getItems, getListing, offerPayload, publishListing, rulesFor, targetPrice, targetQuantity, type Item, type Listing } from './listings.ts';
 import { logActivity, pruneActivity } from './log.ts';
 import { guardPriceChange } from './pricing.ts';
 import { excludedReasonFor, type RuleProduct } from './rules.ts';
@@ -117,6 +117,8 @@ export async function syncShopifyToEbay(opts: { inventoryItemIds?: string[]; pro
       run(`UPDATE listing_items SET ${sets.join(', ')} WHERE sku = ?`, ...vals, u.sku);
     } else if (u.quantity === 0 && OUT_OF_STOCK_REFUSED.test(r?.error ?? '') && (await endSoldOut(u))) {
       ok++;
+    } else if (LISTING_ENDED.test(r?.error ?? '') && (await handleEnded(u.sku, u.quantity))) {
+      ok++;
     } else {
       failed++;
       const error = `${r?.error ?? 'Unknown eBay error'}${OUT_OF_STOCK_REFUSED.test(r?.error ?? '') ? OUT_OF_STOCK_HINT : ''}`;
@@ -130,6 +132,10 @@ export async function syncShopifyToEbay(opts: { inventoryItemIds?: string[]; pro
       run('UPDATE listing_items SET ebay_price = ?, ebay_qty = ?, last_synced_at = ?, last_error = NULL WHERE id = ?', f.price, f.qty, nowIso(), f.item.id);
       ok++;
     } catch (e) {
+      if (LISTING_ENDED.test((e as Error).message) && (await handleEnded(f.item.sku, f.qty))) {
+        ok++;
+        continue;
+      }
       failed++;
       run('UPDATE listing_items SET last_error = ? WHERE id = ?', (e as Error).message, f.item.id);
       logActivity('error', 'sync.push', `eBay offer update failed for ${f.item.sku}: ${(e as Error).message}`);
@@ -166,6 +172,37 @@ async function endSoldOut(u: ebay.PriceQtyUpdate): Promise<boolean> {
   run('UPDATE listing_items SET ebay_qty = 0, last_synced_at = ?, last_error = NULL WHERE listing_id = ?', nowIso(), listing.id);
   logActivity('warn', 'alert.soldout', `Sold out: ended "${listing.title}" on eBay because eBay won't accept quantity 0. It is relisted automatically when Shopify has stock again.${OUT_OF_STOCK_HINT}`, { listingId: listing.id, sku: u.sku });
   return true;
+}
+
+// eBay ended the listing (e.g. its last unit sold while the out-of-stock option was off), so it can't be revised (error 25002)
+const LISTING_ENDED = /eBay error 25002\b.*ended|revise an ended item/i;
+
+/**
+ * The eBay listing has ended. With stock: relist it the way eBay documents for the Inventory API
+ * (update inventory item and offer, then publish the offer again; eBay gives it a new item number).
+ * Without stock: nothing to sell, so just record it as out of stock until Shopify is restocked.
+ */
+async function handleEnded(sku: string, qty: number | undefined): Promise<boolean> {
+  const item = get<Item>('SELECT * FROM listing_items WHERE sku = ?', sku);
+  const listing = item && getListing(item.listing_id);
+  if (!item || !listing) return false;
+  if (!qty) {
+    run('UPDATE listing_items SET ebay_qty = 0, last_synced_at = ?, last_error = NULL WHERE listing_id = ?', nowIso(), listing.id);
+    run(`UPDATE ebay_listings SET status = 'out_of_stock', updated_at = ? WHERE id = ?`, nowIso(), listing.id);
+    return true;
+  }
+  const oldId = listing.ebay_listing_id;
+  try {
+    // Puts the offer in the unpublished state first, so updating it doesn't count as revising the ended listing
+    if (listing.kind === 'group' && listing.group_key) await ebay.withdrawGroup(listing.group_key).catch(() => undefined);
+    else if (item.offer_id) await ebay.withdrawOffer(item.offer_id).catch(() => undefined);
+    const relisted = await publishListing(listing.id, { skipValidation: true });
+    logActivity('success', 'listing.relisted', `Back in stock: relisted "${listing.title}" (eBay item ${relisted.ebay_listing_id}); eBay had ended item ${oldId}`, { listingId: listing.id });
+    return true;
+  } catch (e) {
+    logActivity('error', 'listing.relist', `"${listing.title}" ended on eBay (item ${oldId}) and relisting failed: ${(e as Error).message}`, { listingId: listing.id });
+    return false;
+  }
 }
 
 /** Marks listings out-of-stock at 0 and republishes them automatically if eBay ended them. */
