@@ -543,7 +543,7 @@ export function PricingSection({ onSaved }: { onSaved?: () => void }) {
       <div className="grid gap-4 sm:grid-cols-4">
         {n('ebayFeePct', 'eBay fee estimate', { suffix: '%', hint: 'Used until real fees arrive' })}
         {n('ebayFixedFee', 'Per-order fee', { suffix: '$' })}
-        {n('priceGuardPct', 'Safety limit', { suffix: '%', step: 1, hint: 'Hold larger price jumps for review' })}
+        {n('priceGuardPct', 'Safety limit', { suffix: '%', step: 1, hint: 'Hold larger price jumps for review. 0 = off: every Shopify price change goes to eBay automatically' })}
         {n('soldLookbackDays', 'Sold-price lookback', { suffix: 'days', step: 1, hint: '42 days = 6 weeks' })}
       </div>
       <p className="text-xs text-zinc-500">Shipping charges and label costs are set under Settings, Shipping.</p>
